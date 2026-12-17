@@ -1,0 +1,10 @@
+
+# Local / generated
+.DS_Store
+__pycache__/
+*.pyc
+env/
+.venv/
+Audiobooks/
+Working_files/
+Chapter_wav_files/
