@@ -1,478 +1,305 @@
-# 📚 ebook2audiobook
+# AudioConverter
 
-Convert eBooks to audiobooks with chapters and metadata using Calibre and Coqui XTTS. Supports optional voice cloning and multiple languages!
+Turn an ebook or text document into **one audiobook file** (`.m4b` with chapter markers),
+narrated by [XTTS-v2](https://huggingface.co/coqui/XTTS-v2) in any voice you give it a
+short sample of. Runs locally on your own computer, with a web UI or from the command line.
 
+Based on [DrewThomasson/ebook2audiobook](https://github.com/DrewThomasson/ebook2audiobook),
+with these changes:
 
-#### 🖥️ Web GUI Interface
-![demo_web_gui](https://github.com/user-attachments/assets/85af88a7-05dd-4a29-91de-76a14cf5ef06)
+- **One output file per book** by default (the original left many short chapter files behind),
+  or optional sequential parts of a length you choose, always cut between sentences.
+- Memory-efficient merging with ffmpeg, so very long books work.
+- Input formats are checked up front, with clear warnings for `.txt` and `.pdf`.
+- Better chaptering for plain `.txt` files, and clear errors instead of silent failures.
 
-<details>
-  <summary>Click to see images of Web GUI</summary>
-<img width="1728" alt="image" src="https://github.com/user-attachments/assets/b36c71cf-8e06-484c-a252-934e6b1d0c2f">
-<img width="1728" alt="image" src="https://github.com/user-attachments/assets/c0dab57a-d2d4-4658-bff9-3842ec90cb40">
-<img width="1728" alt="image" src="https://github.com/user-attachments/assets/0a99eeac-c521-4b21-8656-e064c1adc528">
-</details>
+---
 
-## README.md
-- en [English](README.md)
-- zh_CN [简体中文](readme/README_CN.md)
-- ru [Русский](readme/README_RU.md)
+## Contents
 
+1. [Requirements](#1-requirements)
+2. [Installation](#2-installation)
+3. [First run](#3-first-run)
+4. [Usage: web UI](#4-usage-web-ui)
+5. [Usage: command line](#5-usage-command-line)
+6. [Accepted formats and warnings](#6-accepted-formats-and-warnings)
+7. [Output](#7-output)
+8. [How it works](#8-how-it-works)
+9. [Project layout](#9-project-layout)
+10. [Troubleshooting](#10-troubleshooting)
+11. [Docker](#11-docker)
+12. [Credits and licences](#12-credits-and-licences)
 
-## 🌟 Features
+---
 
-- 📖 Converts eBooks to text format with Calibre.
-- 📚 Splits eBook into chapters for organized audio.
-- 🎙️ High-quality text-to-speech with Coqui XTTS.
-- 🗣️ Optional voice cloning with your own voice file.
-- 🌍 Supports multiple languages (English by default).
-- 🖥️ Designed to run on 4GB RAM.
+## 1. Requirements
 
-## 🤗 [Huggingface space demo](https://huggingface.co/spaces/drewThomasson/ebook2audiobookXTTS)
-- Huggingface space is running on free cpu tier so expect very slow or timeout lol, just don't give it giant files is all
-- Best to duplicate space or run locally.
+| What | Why | Notes |
+|---|---|---|
+| **Python 3.10 – 3.12** | runs the app | Tested with 3.11 |
+| **ffmpeg** (includes `ffprobe`) | merges and encodes the audio | must be on your `PATH` |
+| **Calibre** (`ebook-convert`, `ebook-meta`) | reads every format except `.txt` | not needed if you only convert `.txt` |
+| ~6 GB free disk | Python packages + the ~1.8 GB voice model | plus ~170 MB of temporary audio per hour of book |
+| NVIDIA GPU (optional) | much faster narration | CPU works, including Apple Silicon, but is slow |
 
-## Free Google Colab [![Free Google Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DrewThomasson/ebook2audiobookXTTS/blob/main/Notebooks/colab_ebook2audiobookxtts.ipynb)
-
-
-## 🛠️ Requirements
-
-- Python 3.10
-- `coqui-tts` Python package
-- Calibre (for eBook conversion)
-- FFmpeg (for audiobook creation)
-- Optional: Custom voice file for voice cloning
-
-
-### 🔧 Installation Instructions
-
-1. **Install Python 3.x** from [Python.org](https://www.python.org/downloads/).
-
-2. **Install Calibre**:
-   - **Ubuntu**: `sudo apt-get install -y calibre`
-   - **macOS**: `brew install calibre`
-   - **Windows** (Admin Powershell): `choco install calibre`
-
-3. **Install FFmpeg**:
-   - **Ubuntu**: `sudo apt-get install -y ffmpeg`
-   - **macOS**: `brew install ffmpeg`
-   - **Windows** (Admin Powershell): `choco install ffmpeg`
-
-4. **Optional: Install Mecab** (for non-Latin languages):
-   - **Ubuntu**: `sudo apt-get install -y mecab libmecab-dev mecab-ipadic-utf8`
-   - **macOS**: `brew install mecab`, `brew install mecab-ipadic`
-   - **Windows**: [mecab-website-to-install-manually](https://taku910.github.io/mecab/#download) (Note: Japanese support is limited)
-
-5. **Install Python packages**:
-   ```bash
-   pip install coqui-tts==0.24.2 pydub nltk beautifulsoup4 ebooklib tqdm gradio==4.44.0
-   
-   python -m nltk.downloader punkt
-   python -m nltk.downloader punkt_tab
-   ```
-
-   **For non-Latin languages**:
-   ```bash
-   pip install mecab mecab-python3 unidic
-   
-   python -m unidic download
-   ```
-
-## 🌐 Supported Languages
-
-- **English (en)**
-- **Spanish (es)**
-- **French (fr)**
-- **German (de)**
-- **Italian (it)**
-- **Portuguese (pt)**
-- **Polish (pl)**
-- **Turkish (tr)**
-- **Russian (ru)**
-- **Dutch (nl)**
-- **Czech (cs)**
-- **Arabic (ar)**
-- **Chinese (zh-cn)**
-- **Japanese (ja)**
-- **Hungarian (hu)**
-- **Korean (ko)**
-
-Specify the language code when running the script in headless mode.
-## 🚀 Usage
-
-### 🖥️ Launching Gradio Web Interface
-
-1. **Run the Script**:
-   ```bash
-   python app.py
-   ```
-
-2. **Open the Web App**: Click the URL provided in the terminal to access the web app and convert eBooks.
-3. **For Public Link**: Add `--share True` to the end of it like this: `python app.py --share True`
-- **[For More Parameters]**: use the `-h` parameter like this `python app.py -h`
-
-### 📝 Basic Headless Usage
+Install the system tools:
 
 ```bash
-python app.py --headless True --ebook <path_to_ebook_file> --voice [path_to_voice_file] --language [language_code]
+# macOS (Homebrew)
+brew install python@3.11 ffmpeg
+brew install --cask calibre
+
+# Ubuntu / Debian
+sudo apt update && sudo apt install -y python3.11 python3.11-venv ffmpeg calibre
+
+# Windows (PowerShell, winget)
+winget install Python.Python.3.11
+winget install Gyan.FFmpeg
+winget install calibre.calibre
 ```
 
-- **<path_to_ebook_file>**: Path to your eBook file.
-- **[path_to_voice_file]**: Optional for voice cloning.
-- **[language_code]**: Optional to specify language.
-- **[For More Parameters]**: use the `-h` parameter like this `python app.py -h`
-
-### 🧩 Headless Custom XTTS Model Usage
+Check that they are found (open a new terminal first):
 
 ```bash
-python app.py --headless True --use_custom_model True --ebook <ebook_file_path> --voice <target_voice_file_path> --language <language> --custom_model <custom_model_path> --custom_config <custom_config_path> --custom_vocab <custom_vocab_path>
+ffmpeg -version
+ebook-convert --version
 ```
 
-- **<ebook_file_path>**: Path to your eBook file.
-- **<target_voice_file_path>**: Optional for voice cloning.
-- **<language>**: Optional to specify language.
-- **<custom_model_path>**: Path to `model.pth`.
-- **<custom_config_path>**: Path to `config.json`.
-- **<custom_vocab_path>**: Path to `vocab.json`.
-- **[For More Parameters]**: use the `-h` parameter like this `python app.py -h`
-
-
-### 🧩 Headless Custom XTTS Model Usage With Zip link to XTTS Fine-Tune Model 🌐
+## 2. Installation
 
 ```bash
-python app.py --headless True --use_custom_model True --ebook <ebook_file_path> --voice <target_voice_file_path> --language <language> --custom_model_url <custom_model_URL_ZIP_path>
+git clone https://github.com/SabastianGu/AudioConverter.git
+cd AudioConverter
+
+python3.11 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+
+pip install --upgrade pip
+pip install -r requirements.txt
 ```
 
-- **<ebook_file_path>**: Path to your eBook file.
-- **<target_voice_file_path>**: Optional for voice cloning.
-- **<language>**: Optional to specify language.
-- **<custom_model_URL_ZIP_path>**: URL Path to zip of Model folder. For Example this for the [xtts_David_Attenborough_fine_tune](https://huggingface.co/drewThomasson/xtts_David_Attenborough_fine_tune/tree/main) `https://huggingface.co/drewThomasson/xtts_David_Attenborough_fine_tune/resolve/main/Finished_model_files.zip?download=true`
-- For a custom model a ref audio clip of the voice will also be needed:
-[ref audio clip of David Attenborough](https://huggingface.co/drewThomasson/xtts_David_Attenborough_fine_tune/blob/main/ref.wav)
-- **[For More Parameters]**: use the `-h` parameter like this `python app.py -h`
-
-### 🔍 For Detailed Guide with list of all Parameters to use
-```bash
-python app.py -h
-```
-- This will output the following:
-```bash
-usage: app.py [-h] [--share SHARE] [--headless HEADLESS] [--ebook EBOOK] [--voice VOICE]
-              [--language LANGUAGE] [--use_custom_model USE_CUSTOM_MODEL]
-              [--custom_model CUSTOM_MODEL] [--custom_config CUSTOM_CONFIG]
-              [--custom_vocab CUSTOM_VOCAB] [--custom_model_url CUSTOM_MODEL_URL]
-              [--temperature TEMPERATURE] [--length_penalty LENGTH_PENALTY]
-              [--repetition_penalty REPETITION_PENALTY] [--top_k TOP_K] [--top_p TOP_P]
-              [--speed SPEED] [--enable_text_splitting ENABLE_TEXT_SPLITTING]
-
-Convert eBooks to Audiobooks using a Text-to-Speech model. You can either launch the
-Gradio interface or run the script in headless mode for direct conversion.
-
-options:
-  -h, --help            show this help message and exit
-  --share SHARE         Set to True to enable a public shareable Gradio link. Defaults
-                        to False.
-  --headless HEADLESS   Set to True to run in headless mode without the Gradio
-                        interface. Defaults to False.
-  --ebook EBOOK         Path to the ebook file for conversion. Required in headless
-                        mode.
-  --voice VOICE         Path to the target voice file for TTS. Optional, uses a default
-                        voice if not provided.
-  --language LANGUAGE   Language for the audiobook conversion. Options: en, es, fr, de,
-                        it, pt, pl, tr, ru, nl, cs, ar, zh-cn, ja, hu, ko. Defaults to
-                        English (en).
-  --use_custom_model USE_CUSTOM_MODEL
-                        Set to True to use a custom TTS model. Defaults to False. Must
-                        be True to use custom models, otherwise you'll get an error.
-  --custom_model CUSTOM_MODEL
-                        Path to the custom model file (.pth). Required if using a custom
-                        model.
-  --custom_config CUSTOM_CONFIG
-                        Path to the custom config file (config.json). Required if using
-                        a custom model.
-  --custom_vocab CUSTOM_VOCAB
-                        Path to the custom vocab file (vocab.json). Required if using a
-                        custom model.
-  --custom_model_url CUSTOM_MODEL_URL
-                        URL to download the custom model as a zip file. Optional, but
-                        will be used if provided. Examples include David Attenborough's
-                        model: 'https://huggingface.co/drewThomasson/xtts_David_Attenbor
-                        ough_fine_tune/resolve/main/Finished_model_files.zip?download=tr
-                        ue'. More XTTS fine-tunes can be found on my Hugging Face at
-                        'https://huggingface.co/drewThomasson'.
-  --temperature TEMPERATURE
-                        Temperature for the model. Defaults to 0.65. Higher Tempatures
-                        will lead to more creative outputs IE: more Hallucinations.
-                        Lower Tempatures will be more monotone outputs IE: less
-                        Hallucinations.
-  --length_penalty LENGTH_PENALTY
-                        A length penalty applied to the autoregressive decoder. Defaults
-                        to 1.0. Not applied to custom models.
-  --repetition_penalty REPETITION_PENALTY
-                        A penalty that prevents the autoregressive decoder from
-                        repeating itself. Defaults to 2.0.
-  --top_k TOP_K         Top-k sampling. Lower values mean more likely outputs and
-                        increased audio generation speed. Defaults to 50.
-  --top_p TOP_P         Top-p sampling. Lower values mean more likely outputs and
-                        increased audio generation speed. Defaults to 0.8.
-  --speed SPEED         Speed factor for the speech generation. IE: How fast the
-                        Narrerator will speak. Defaults to 1.0.
-  --enable_text_splitting ENABLE_TEXT_SPLITTING
-                        Enable splitting text into sentences. Defaults to True.
-
-Example: python script.py --headless --ebook path_to_ebook --voice path_to_voice
---language en --use_custom_model True --custom_model model.pth --custom_config
-config.json --custom_vocab vocab.json
-```
-
-
-<details>
-  <summary>⚠️ Legacy-Depricated Old Use Instructions</summary>
-   
-## 🚀 Usage
-
-## Legacy files have been moved to `ebook2audiobookXTTS/legacy/`
-
-### 🖥️ Gradio Web Interface
-
-1. **Run the Script**:
-   ```bash
-   python custom_model_ebook2audiobookXTTS_gradio.py
-   ```
-
-2. **Open the Web App**: Click the URL provided in the terminal to access the web app and convert eBooks.
-
-### 📝 Basic Usage
+**NVIDIA GPU (Windows/Linux):** install the CUDA build of PyTorch *before* the requirements,
+otherwise you get the CPU-only build:
 
 ```bash
-python ebook2audiobook.py <path_to_ebook_file> [path_to_voice_file] [language_code]
+pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu121
+pip install -r requirements.txt
 ```
 
-- **<path_to_ebook_file>**: Path to your eBook file.
-- **[path_to_voice_file]**: Optional for voice cloning.
-- **[language_code]**: Optional to specify language.
+When the app starts it prints `Device selected is: cuda` (GPU) or `cpu`.
 
-### 🧩 Custom XTTS Model
+## 3. First run
 
 ```bash
-python custom_model_ebook2audiobookXTTS.py <ebook_file_path> <target_voice_file_path> <language> <custom_model_path> <custom_config_path> <custom_vocab_path>
+python app.py
 ```
 
-- **<ebook_file_path>**: Path to your eBook file.
-- **<target_voice_file_path>**: Optional for voice cloning.
-- **<language>**: Optional to specify language.
-- **<custom_model_path>**: Path to `model.pth`.
-- **<custom_config_path>**: Path to `config.json`.
-- **<custom_vocab_path>**: Path to `vocab.json`.
-</details>
+On the first conversion the app downloads the XTTS-v2 model (~1.8 GB) and NLTK's sentence
+data. Both are cached, so this happens once.
 
-### 🐳 Using Docker
+- **Model cache location:** `~/.local/share/tts` (Linux), `~/Library/Application Support/tts`
+  (macOS), `%LOCALAPPDATA%\tts` (Windows).
+- **Licence prompt:** XTTS-v2 is released under the
+  [Coqui Public Model License](https://coqui.ai/cpml), which allows **non-commercial use only**.
+  On first download you are asked to agree **in the terminal** (type `y`). The web page waits
+  until you do. To accept it in advance, once you have read the licence:
 
-You can also use Docker to run the eBook to Audiobook converter. This method ensures consistency across different environments and simplifies setup.
+  ```bash
+  export COQUI_TOS_AGREED=1          # Windows PowerShell: $env:COQUI_TOS_AGREED=1
+  ```
 
-#### 🚀 Running the Docker Container
-
-To run the Docker container and start the Gradio interface, use the following command:
-
- -Run with CPU only
-```powershell
-docker run -it --rm -p 7860:7860 --platform=linux/amd64 athomasson2/ebook2audiobookxtts:huggingface python app.py
-```
- -Run with GPU Speedup (Nvida graphics cards only)
-```powershell
-docker run -it --rm --gpus all -p 7860:7860 --platform=linux/amd64 athomasson2/ebook2audiobookxtts:huggingface python app.py
-```
-
-This command will start the Gradio interface on port 7860.(localhost:7860)
-- For more options like running the docker in headless mode or making the gradio link public add the `-h` parameter after the `app.py` in the docker launch command
-<details>
-  <summary><strong>Example of using docker in headless mode or modifying anything with the extra parameters + Full guide</strong></summary>
-   
-## Example of using docker in headless mode
-
-first for a docker pull of the latest with
-```bash 
-docker pull athomasson2/ebook2audiobookxtts:huggingface
-```
-
-- Before you do run this you need to create a dir named "input-folder" in your current dir which will be linked, This is where you can put your input files for the docker image to see
-```bash
-mkdir input-folder && mkdir Audiobooks
-```
-
-- In the command below swap out **YOUR_INPUT_FILE.TXT** with the name of your input file 
+Quick test with the bundled sample book:
 
 ```bash
-docker run -it --rm \
-    -v $(pwd)/input-folder:/home/user/app/input_folder \
-    -v $(pwd)/Audiobooks:/home/user/app/Audiobooks \
-    --platform linux/amd64 \
-    athomasson2/ebook2audiobookxtts:huggingface \
-    python app.py --headless True --ebook /home/user/app/input_folder/YOUR_INPUT_FILE.TXT
+python app.py --headless --ebook demo_mini_story_chapters_Drew.epub
 ```
 
-- And that should be it! 
-
-- The output Audiobooks will be found in the Audiobook folder which will also be located in your local dir you ran this docker command in
-
-
-## To get the help command for the other parameters this program has you can run this 
+## 4. Usage: web UI
 
 ```bash
-docker run -it --rm \
-    --platform linux/amd64 \
-    athomasson2/ebook2audiobookxtts:huggingface \
-    python app.py -h
-
+python app.py
 ```
 
+Open **http://localhost:7860** in your browser.
 
-and that will output this 
+1. **eBook / Document File:** upload your book. Open *Accepted formats and warnings* to see
+   what is supported.
+2. **Target Voice File (optional):** a clean recording of one speaker, ideally 6–30 seconds,
+   WAV, no music or background noise. If you leave it empty, `default_voice.wav` is used.
+   Only clone voices you have permission to use.
+3. **Language:** language of the book (`en`, `es`, `fr`, `de`, `it`, `pt`, `pl`, `tr`, `ru`,
+   `nl`, `cs`, `ar`, `zh-cn`, `ja`, `hu`, `ko`).
+4. **Max minutes per output file:** `0` (default) gives **one file for the whole book**.
+   Enter e.g. `30` to get `Part 1`, `Part 2`, … of at most 30 minutes each.
+5. *Audio Generation Preferences* tab (optional): temperature, speed, etc. The defaults are fine.
+6. Click **Convert to Audiobook**. Progress is shown in the terminal. When it finishes, the
+   book plays in the page and **Download Audiobook Files** gives you the file.
+
+Other options:
+
+- **Use Custom Model:** use your own fine-tuned XTTS model (`model.pth`, `config.json`,
+  `vocab.json`, or a zip URL containing them).
+- The server listens on all network interfaces, so other devices on your network can open
+  `http://<your-ip>:7860`. Add `--share True` for a temporary public Gradio link.
+
+## 5. Usage: command line
 
 ```bash
-user/app/ebook2audiobookXTTS/input-folder -v $(pwd)/Audiobooks:/home/user/app/ebook2audiobookXTTS/Audiobooks --memory="4g" --network none --platform linux/amd64 athomasson2/ebook2audiobookxtts:huggingface python app.py -h
-starting...
-usage: app.py [-h] [--share SHARE] [--headless HEADLESS] [--ebook EBOOK] [--voice VOICE]
-              [--language LANGUAGE] [--use_custom_model USE_CUSTOM_MODEL]
-              [--custom_model CUSTOM_MODEL] [--custom_config CUSTOM_CONFIG]
-              [--custom_vocab CUSTOM_VOCAB] [--custom_model_url CUSTOM_MODEL_URL]
-              [--temperature TEMPERATURE] [--length_penalty LENGTH_PENALTY]
-              [--repetition_penalty REPETITION_PENALTY] [--top_k TOP_K] [--top_p TOP_P]
-              [--speed SPEED] [--enable_text_splitting ENABLE_TEXT_SPLITTING]
+python app.py --headless --ebook "My Book.epub"
 
-Convert eBooks to Audiobooks using a Text-to-Speech model. You can either launch the
-Gradio interface or run the script in headless mode for direct conversion.
-
-options:
-  -h, --help            show this help message and exit
-  --share SHARE         Set to True to enable a public shareable Gradio link. Defaults
-                        to False.
-  --headless HEADLESS   Set to True to run in headless mode without the Gradio
-                        interface. Defaults to False.
-  --ebook EBOOK         Path to the ebook file for conversion. Required in headless
-                        mode.
-  --voice VOICE         Path to the target voice file for TTS. Optional, uses a default
-                        voice if not provided.
-  --language LANGUAGE   Language for the audiobook conversion. Options: en, es, fr, de,
-                        it, pt, pl, tr, ru, nl, cs, ar, zh-cn, ja, hu, ko. Defaults to
-                        English (en).
-  --use_custom_model USE_CUSTOM_MODEL
-                        Set to True to use a custom TTS model. Defaults to False. Must
-                        be True to use custom models, otherwise you'll get an error.
-  --custom_model CUSTOM_MODEL
-                        Path to the custom model file (.pth). Required if using a custom
-                        model.
-  --custom_config CUSTOM_CONFIG
-                        Path to the custom config file (config.json). Required if using
-                        a custom model.
-  --custom_vocab CUSTOM_VOCAB
-                        Path to the custom vocab file (vocab.json). Required if using a
-                        custom model.
-  --custom_model_url CUSTOM_MODEL_URL
-                        URL to download the custom model as a zip file. Optional, but
-                        will be used if provided. Examples include David Attenborough's
-                        model: 'https://huggingface.co/drewThomasson/xtts_David_Attenbor
-                        ough_fine_tune/resolve/main/Finished_model_files.zip?download=tr
-                        ue'. More XTTS fine-tunes can be found on my Hugging Face at
-                        'https://huggingface.co/drewThomasson'.
-  --temperature TEMPERATURE
-                        Temperature for the model. Defaults to 0.65. Higher Tempatures
-                        will lead to more creative outputs IE: more Hallucinations.
-                        Lower Tempatures will be more monotone outputs IE: less
-                        Hallucinations.
-  --length_penalty LENGTH_PENALTY
-                        A length penalty applied to the autoregressive decoder. Defaults
-                        to 1.0. Not applied to custom models.
-  --repetition_penalty REPETITION_PENALTY
-                        A penalty that prevents the autoregressive decoder from
-                        repeating itself. Defaults to 2.0.
-  --top_k TOP_K         Top-k sampling. Lower values mean more likely outputs and
-                        increased audio generation speed. Defaults to 50.
-  --top_p TOP_P         Top-p sampling. Lower values mean more likely outputs and
-                        increased audio generation speed. Defaults to 0.8.
-  --speed SPEED         Speed factor for the speech generation. IE: How fast the
-                        Narrerator will speak. Defaults to 1.0.
-  --enable_text_splitting ENABLE_TEXT_SPLITTING
-                        Enable splitting text into sentences. Defaults to True.
-
-Example: python script.py --headless --ebook path_to_ebook --voice path_to_voice
---language en --use_custom_model True --custom_model model.pth --custom_config
-config.json --custom_vocab vocab.json
+# your own narrator voice, Spanish, split into 45-minute parts
+python app.py --headless --ebook libro.epub --voice narrator.wav --language es --max_part_minutes 45
 ```
-</details>
 
-#### 🖥️ Docker GUI 
-![demo_web_gui](https://github.com/user-attachments/assets/85af88a7-05dd-4a29-91de-76a14cf5ef06)
+| Option | Default | Meaning |
+|---|---|---|
+| `--headless` | off | run without the web UI |
+| `--ebook PATH` | — | input file (required with `--headless`) |
+| `--voice PATH` | `default_voice.wav` | narrator voice sample |
+| `--language CODE` | `en` | book language (see list above) |
+| `--max_part_minutes N` | `0` | `0` = one file; `N` = parts of at most N minutes |
+| `--speed X` | `1.0` | speaking speed |
+| `--temperature X` | `0.65` | higher = more expressive, but more mistakes |
+| `--use_custom_model` + `--custom_model/--custom_config/--custom_vocab` or `--custom_model_url` | off | fine-tuned XTTS model |
+| `--share True` | off | public Gradio link (UI mode) |
 
-<details>
-  <summary>Click to see images of Web GUI</summary>
-<img width="1728" alt="image" src="https://github.com/user-attachments/assets/b36c71cf-8e06-484c-a252-934e6b1d0c2f">
-<img width="1728" alt="image" src="https://github.com/user-attachments/assets/c0dab57a-d2d4-4658-bff9-3842ec90cb40">
-<img width="1728" alt="image" src="https://github.com/user-attachments/assets/0a99eeac-c521-4b21-8656-e064c1adc528">
-</details>
-### 🛠️ For Custom Xtts Models
+Run `python app.py --help` for the full list.
 
-Models built to be better at a specific voice. Check out my Hugging Face page [here](https://huggingface.co/drewThomasson).
+## 6. Accepted formats and warnings
 
-To use a custom model, paste the link of the `Finished_model_files.zip` file like this:
+| Format | Notes |
+|---|---|
+| `.epub` | **Best results:** real chapters, cover art and title are used |
+| `.mobi`, `.azw`, `.azw3` | Kindle, **DRM-free files only** |
+| `.fb2`, `.docx`, `.odt`, `.rtf`, `.html`, `.htm`, `.xhtml`, `.lit`, `.pdb` | fine |
+| `.txt` | works, see warning |
+| `.pdf` | works, see warning |
 
-[David Attenborough fine tuned Finished_model_files.zip](https://huggingface.co/drewThomasson/xtts_David_Attenborough_fine_tune/resolve/main/Finished_model_files.zip?download=true)
+Rejected: comics (`.cbz`, `.cbr`) and `.djvu`. They are images, so there is no text to read.
 
-For a custom model a ref audio clip of the voice will also be needed:
-[ref audio clip of David Attenborough](https://huggingface.co/drewThomasson/xtts_David_Attenborough_fine_tune/blob/main/ref.wav)
+> **⚠️ .txt:** plain text has no real chapter structure, so chapters are guessed. A new chapter
+> starts at a heading on its own line (`Chapter 3`, `CHAPTER IV`, a lone Roman numeral or
+> `# Title`), and short sections are merged until a chapter has ~2,300+ characters. With no
+> headings, chapters are cut by size. Separate paragraphs with blank lines. The file must be
+> **UTF-8**, otherwise some characters come out garbled. There is no cover or title metadata;
+> the file name becomes the book title.
 
+> **⚠️ .pdf:** PDF stores page layout, not text flow. Expect page headers, footers and page
+> numbers to be read aloud, footnotes to interrupt sentences, multi-column pages, tables and
+> captions to come out in the wrong order, words hyphenated across lines to be split, and
+> weak chapter detection. **Scanned PDFs** (photos of pages) contain no text: run OCR first,
+> e.g. `ocrmypdf in.pdf out.pdf`. If less than 100 characters of text can be extracted, the
+> app stops before narration instead of wasting hours. If an EPUB or DOCX of the same book
+> exists, use that instead.
 
+## 7. Output
 
-More details can be found at the [Dockerfile Hub Page]([https://github.com/DrewThomasson/ebook2audiobookXTTS](https://hub.docker.com/repository/docker/athomasson2/ebook2audiobookxtts/general)).
+- Finished books go to **`Audiobooks/`**:
+  - `Audiobooks/<Book name>.m4b`: one file (default), or
+  - `Audiobooks/<Book name> - Part 1.m4b`, `Part 2`, … when a max length is set.
+- `.m4b` is the standard audiobook format: AAC audio with **chapter markers**, plus cover art
+  when the source has one. It plays in Apple Books, VLC, BookPlayer, Smart AudioBook Player,
+  foobar2000 and most players. Rename it to `.m4a` if a player refuses the extension.
+- Size: roughly 20–30 MB per hour of audio (AAC 64 kbps mono, plenty for speech).
+- `Working_files/` and `Chapter_wav_files/` are temporary. They are wiped at the start of each
+  run, and the chapter audio is deleted after a successful merge.
 
-## 🌐 Fine Tuned Xtts models
+## 8. How it works
 
-To find already fine-tuned XTTS models, visit [this Hugging Face link](https://huggingface.co/drewThomasson) 🌐. Search for models that include "xtts fine tune" in their names.
+```
+input file
+   │  1. format check (extension whitelist, .txt/.pdf warnings)
+   ▼
+chapter extraction ──► Working_files/temp_ebook/chapter_N.txt
+   │  .txt : split directly on blank lines + heading detection
+   │  other: Calibre ebook-convert → EPUB → one chapter per EPUB document
+   │         (sections shorter than ~2,300 chars are merged into the previous one)
+   │  2. sanity check: stop if (almost) no text was extracted
+   ▼
+narration (XTTS-v2, per chapter)
+   │  NLTK splits each chapter into sentences; long sentences are cut to the
+   │  model's per-language character limit; each piece is synthesised with
+   │  the cloned voice (24 kHz mono)
+   ▼
+Chapter_wav_files/audio_chapter_N.wav  (+ .json with sentence timestamps)
+   │
+   ▼
+assembly (assemble_audiobook)
+   │  • measure each chapter from its WAV header (no decoding)
+   │  • plan output: one part (default) or parts ≤ N minutes, cut at chapter
+   │    boundaries first, sentence boundaries second (from the .json timestamps)
+   │  • ffmpeg concat demuxer streams the chapter WAVs straight from disk
+   │    → AAC 64k mono .m4b with chapter markers, title and cover art
+   │  • ffprobe checks each file's length against the chapter audio total
+   │  • only then is the file moved into Audiobooks/ (all-or-nothing)
+   ▼
+Audiobooks/<Book>.m4b
+```
 
-## 🎥 Demos
+Design notes:
 
-Rainy day voice
+- **Why one `.m4b` instead of many files:** players handle chapters inside one file, so you
+  keep navigation without managing dozens of fragments.
+- **Why the ffmpeg concat demuxer:** the previous approach decoded every chapter into Python
+  memory and wrote one giant temporary WAV, which used ~170 MB RAM per hour of audio and
+  breaks past 4 GB. Streaming keeps memory flat regardless of book length.
+- **Failure safety:** if any step of the merge fails, nothing half-written is left in
+  `Audiobooks/`, and the chapter WAVs are kept so you can see what happened.
 
-https://github.com/user-attachments/assets/8486603c-38b1-43ce-9639-73757dfb1031
+Everything lives in `app.py`. The main entry points are `convert_ebook_to_audio()` (the whole
+pipeline), `create_chapter_labeled_book()` (chaptering),
+`convert_chapters_to_audio_standard_model()` / `_custom_model()` (narration) and
+`assemble_audiobook()` (merging).
 
-David Attenborough voice
+## 9. Project layout
 
-https://github.com/user-attachments/assets/47c846a7-9e51-4eb9-844a-7460402a20a8
+```
+app.py                  # the whole app: web UI, CLI, chaptering, narration, merging
+requirements.txt        # pinned Python dependencies
+Dockerfile              # container build (see below)
+default_voice.wav       # narrator voice used when you don't upload one
+demo_mini_story_chapters_Drew.epub   # small sample book for testing
+Audiobooks/             # finished audiobooks (created when you run it)
+Working_files/          # temporary text (created and cleaned automatically)
+Chapter_wav_files/      # temporary chapter audio (created and cleaned automatically)
+legacy/, Notebooks/, readme/         # leftovers from the original project, not used by app.py
+```
 
+## 10. Troubleshooting
 
-## 🤗 [Huggingface space demo](https://huggingface.co/spaces/drewThomasson/ebook2audiobookXTTS)
-- Huggingface space is running on free cpu tier so expect very slow or timeout lol, just don't give it giant files is all
-- Best to duplicate space or run locally.
+| Problem | Fix |
+|---|---|
+| `Calibre is not installed` | Install Calibre and make sure `ebook-convert --version` works in a **new** terminal. On macOS, if it is not found: `export PATH="/Applications/calibre.app/Contents/MacOS:$PATH"` |
+| `ffmpeg was not found` / pydub warning about ffmpeg | Install ffmpeg and check `ffmpeg -version` |
+| The page seems stuck on the first conversion | The terminal is waiting for you to accept the model licence; type `y`, or set `COQUI_TOS_AGREED=1` |
+| `LookupError: punkt_tab` | `python -c "import nltk; nltk.download('punkt_tab')"` (normally done automatically) |
+| Very slow | Expected on CPU. Use an NVIDIA GPU with the CUDA build of torch (see Installation) |
+| `CUDA out of memory` | Close other GPU programs; XTTS needs roughly 4 GB of VRAM |
+| Weird characters in narration from `.txt` | Re-save the file as UTF-8 |
+| `Only N characters of text could be extracted` | The file is scanned/image-only or DRM-protected; OCR it or use another copy |
+| Header/page numbers read aloud | That is a PDF limitation (see warnings); use EPUB/DOCX if possible |
+| `Audiobook assembly failed …` | The chapter audio is kept in `Chapter_wav_files/`; the message says which step failed |
 
-## Free Google Colab [![Free Google Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DrewThomasson/ebook2audiobookXTTS/blob/main/Notebooks/colab_ebook2audiobookxtts.ipynb)
+## 11. Docker
 
+```bash
+docker build -t audioconverter .
 
+# NVIDIA GPU (needs the NVIDIA Container Toolkit); drop --gpus all for CPU
+docker run --gpus all -p 7860:7860 \
+  -e COQUI_TOS_AGREED=1 \
+  -v tts-models:/root/.local/share/tts \
+  -v "$(pwd)/Audiobooks:/app/Audiobooks" \
+  audioconverter
+```
 
-## 📚 Supported eBook Formats
+Then open http://localhost:7860. The `tts-models` volume keeps the 1.8 GB model between runs.
 
-- `.epub`, `.pdf`, `.mobi`, `.txt`, `.html`, `.rtf`, `.chm`, `.lit`, `.pdb`, `.fb2`, `.odt`, `.cbr`, `.cbz`, `.prc`, `.lrf`, `.pml`, `.snb`, `.cbc`, `.rb`, `.tcr`
-- **Best results**: `.epub` or `.mobi` for automatic chapter detection
+## 12. Credits and licences
 
-## 📂 Output
-
-- Creates an `.m4b` file with metadata and chapters.
-- **Example Output**: ![Example](https://github.com/DrewThomasson/VoxNovel/blob/dc5197dff97252fa44c391dc0596902d71278a88/readme_files/example_in_app.jpeg)
-
-## 🛠️ Common Issues:
-- "It's slow!" - On CPU only this is very slow, and you can only get speedups though a NVIDIA GPU. [Discussion about this](https://github.com/DrewThomasson/ebook2audiobookXTTS/discussions/19#discussioncomment-10879846) For faster multilingual generation I would suggest my other [project that uses piper-tts](https://github.com/DrewThomasson/ebook2audiobookpiper-tts) instead(It doesn't have zero-shot voice cloning though, and is siri quality voices, but it is much faster on cpu.)
-- "I'm having dependency issues" - Just use the docker, its fully self contained and has a headless mode, add `-h` parameter after the `app.py` in the docker run command for more information.
-- "Im getting a truncated audio issue!" - PLEASE MAKE AN ISSUE OF THIS, I don't speak every language and I need advise from each person to fine tune my sentense splitting function on any other languages.😊
-- "The loading bar is stuck at 30% in the web gui!" - The web gui loading bar is extreamly basic as its just split between the three loading steps, refer to the terminal and what sentense it's on for a more accurate gauge on where is it progress wise.
-
-## What I need help with! 🙌 
-## [Full list of things can be found here](https://github.com/DrewThomasson/ebook2audiobookXTTS/issues/32)
-- Any help from people speaking any of the supported langues to help with proper sentence splitting methods
-- Potentially creating readme Guides for Multiple languages(Becuase the only language I know is English 😔)
-
-## 🙏 Special Thanks
-
-- **Coqui TTS**: [Coqui TTS GitHub](https://github.com/coqui-ai/TTS)
-- **Calibre**: [Calibre Website](https://calibre-ebook.com)
-
-- [@shakenbake15 for better chapter saving method](https://github.com/DrewThomasson/ebook2audiobookXTTS/issues/8) 
-
+- Code: based on [ebook2audiobook](https://github.com/DrewThomasson/ebook2audiobook) by
+  Drew Thomasson, MIT licence (see `LICENSE`).
+- TTS engine: [coqui-tts](https://github.com/idiap/coqui-ai-TTS) (MPL-2.0).
+- Voice model: [XTTS-v2](https://huggingface.co/coqui/XTTS-v2),
+  [Coqui Public Model License](https://coqui.ai/cpml): **non-commercial use only**.
+  Audio you generate falls under that licence.

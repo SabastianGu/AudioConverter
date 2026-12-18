@@ -1,0 +1,14 @@
+# Tested with Python 3.11 on macOS (Apple Silicon). Python 3.10-3.12 should work.
+# NVIDIA GPU users: install the CUDA build of torch/torchaudio FIRST (see README),
+# then run `pip install -r requirements.txt`.
+coqui-tts==0.24.2          # XTTS-v2 text-to-speech (maintained fork of Coqui TTS)
+transformers==4.42.4       # pinned to the tested version (XTTS is sensitive to transformers upgrades)
+torch==2.5.1               # pinned: app patches torch.load for >=2.6, but 2.5.1 is what's tested
+torchaudio==2.5.1
+numpy==1.26.4
+gradio==4.44.0             # web UI
+pydub==0.25.1              # audio handling (needs ffmpeg on PATH)
+nltk==3.9.1                # sentence splitting (punkt_tab data is downloaded on first run)
+EbookLib==0.18             # reading EPUB chapters
+beautifulsoup4==4.12.3     # HTML -> text
+tqdm==4.67.1

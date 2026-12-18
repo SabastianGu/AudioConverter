@@ -51,18 +51,28 @@ language_mapping = {
 # Convert the list of languages to a string to display in the help text
 language_options_str = ", ".join(language_options)
 
+def str2bool(value):
+    """argparse helper: `--flag`, `--flag True` and `--flag False` all behave as expected."""
+    if isinstance(value, bool):
+        return value
+    if value.lower() in ("1", "true", "yes", "y", "on"):
+        return True
+    if value.lower() in ("0", "false", "no", "n", "off"):
+        return False
+    raise argparse.ArgumentTypeError(f"expected a boolean, got {value!r}")
+
 # Argument parser to handle optional parameters with descriptions
 parser = argparse.ArgumentParser(
     description="Convert eBooks to Audiobooks using a Text-to-Speech model. You can either launch the Gradio interface or run the script in headless mode for direct conversion.",
     epilog="Example: python script.py --headless --ebook path_to_ebook --voice path_to_voice --language en --use_custom_model True --custom_model model.pth --custom_config config.json --custom_vocab vocab.json"
 )
-parser.add_argument("--share", type=bool, default=False, help="Set to True to enable a public shareable Gradio link. Defaults to False.")
-parser.add_argument("--headless", type=bool, default=False, help="Set to True to run in headless mode without the Gradio interface. Defaults to False.")
+parser.add_argument("--share", type=str2bool, nargs="?", const=True, default=False, help="Set to True to enable a public shareable Gradio link. Defaults to False.")
+parser.add_argument("--headless", type=str2bool, nargs="?", const=True, default=False, help="Set to True to run in headless mode without the Gradio interface. Defaults to False.")
 parser.add_argument("--ebook", type=str, help="Path to the ebook file for conversion. Required in headless mode.")
 parser.add_argument("--voice", type=str, help="Path to the target voice file for TTS. Optional, uses a default voice if not provided.")
 parser.add_argument("--language", type=str, default="en", 
                     help=f"Language for the audiobook conversion. Options: {language_options_str}. Defaults to English (en).")
-parser.add_argument("--use_custom_model", type=bool, default=False, 
+parser.add_argument("--use_custom_model", type=str2bool, nargs="?", const=True, default=False, 
                     help="Set to True to use a custom TTS model. Defaults to False. Must be True to use custom models, otherwise you'll get an error.")
 parser.add_argument("--custom_model", type=str, help="Path to the custom model file (.pth). Required if using a custom model.")
 parser.add_argument("--custom_config", type=str, help="Path to the custom config file (config.json). Required if using a custom model.")
@@ -79,7 +89,7 @@ parser.add_argument("--top_k", type=int, default=50, help="Top-k sampling. Lower
 parser.add_argument("--top_p", type=float, default=0.8, help="Top-p sampling. Lower values mean more likely outputs and increased audio generation speed. Defaults to 0.8.")
 parser.add_argument("--speed", type=float, default=1.0, help="Speed factor for the speech generation. IE: How fast the Narrerator will speak. Defaults to 1.0.")
 parser.add_argument("--max_part_minutes", type=float, default=0, help="Max length of one output audiobook file in minutes. 0 (default) = one single file for the whole book; e.g. 30 = sequential 'Part N' files of at most 30 minutes, cut at chapter/sentence boundaries.")
-parser.add_argument("--enable_text_splitting", type=bool, default=False, help="Enable splitting text into sentences. Defaults to True.")
+parser.add_argument("--enable_text_splitting", type=str2bool, nargs="?", const=True, default=False, help="Enable splitting text into sentences. Defaults to True.")
 
 args = parser.parse_args()
 
@@ -116,6 +126,11 @@ import socket
 #import unidic
 
 #nltk.download('punkt_tab')
+# Sentence splitting (nltk >= 3.9) needs the punkt_tab data; fetch it once if missing.
+try:
+    nltk.data.find("tokenizers/punkt_tab")
+except LookupError:
+    nltk.download("punkt_tab", quiet=True)
 
 # Import the locally stored Xtts default model
 #import import_locally_stored_tts_model_files
