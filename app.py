@@ -78,6 +78,7 @@ parser.add_argument("--repetition_penalty", type=float, default=2.0, help="A pen
 parser.add_argument("--top_k", type=int, default=50, help="Top-k sampling. Lower values mean more likely outputs and increased audio generation speed. Defaults to 50.")
 parser.add_argument("--top_p", type=float, default=0.8, help="Top-p sampling. Lower values mean more likely outputs and increased audio generation speed. Defaults to 0.8.")
 parser.add_argument("--speed", type=float, default=1.0, help="Speed factor for the speech generation. IE: How fast the Narrerator will speak. Defaults to 1.0.")
+parser.add_argument("--max_part_minutes", type=float, default=0, help="Max length of one output audiobook file in minutes. 0 (default) = one single file for the whole book; e.g. 30 = sequential 'Part N' files of at most 30 minutes, cut at chapter/sentence boundaries.")
 parser.add_argument("--enable_text_splitting", type=bool, default=False, help="Enable splitting text into sentences. Defaults to True.")
 
 args = parser.parse_args()
@@ -96,6 +97,7 @@ import numpy as np
 from pydub import AudioSegment
 from pydub.exceptions import CouldntDecodeError
 import tempfile
+import wave
 from pydub import AudioSegment
 import nltk
 from nltk.tokenize import sent_tokenize
@@ -338,49 +340,69 @@ def create_m4b_from_chapters(input_dir, ebook_file, output_dir):
 
 
 # ---------------------------------------------------------------------------
-# Duration-aware audiobook assembly (replaces create_m4b_from_chapters as the
-# entry point used by convert_ebook_to_audio). See .agent-workspace/01-architecture.md
-# for the full design. This is the fix for "creates a lot of short audios instead
-# of one full audio": all per-chapter wavs are merged into the minimal number of
-# final .m4b files, each capped at MAX_PART_DURATION_SECONDS (30 minutes), splitting
-# only at chapter boundaries (preferred) or sentence boundaries (fallback, using the
-# sidecar manifests written by combine_wav_files above) -- never mid-word/mid-sentence.
+# Audiobook assembly: merge the per-chapter wavs into the final .m4b file(s).
+#
+# Default (max_part_seconds=None): ONE .m4b for the whole book, with a chapter
+# marker per chapter so players can still jump between chapters.
+#
+# Optional cap (CLI --max_part_minutes / "Max minutes per output file" in the UI):
+# the book is split into sequential "<Book> - Part N.m4b" files, cut at chapter
+# boundaries first and at sentence boundaries (from the .json manifests written by
+# combine_wav_files) second -- never mid-sentence.
+#
+# The merge is streamed by ffmpeg's concat demuxer straight from the chapter wavs
+# (inpoint/outpoint for partial chapters): no decoding into Python memory, no giant
+# temporary combined.wav and no 4 GB WAV limit. Memory use is constant, so book
+# length is effectively unbounded.
 # ---------------------------------------------------------------------------
 
-MAX_PART_DURATION_SECONDS = 1800  # hard cap: 30 minutes per output file (brief requirement)
-MAX_PART_DURATION_MS = MAX_PART_DURATION_SECONDS * 1000
-MIN_FILL_MS = 60 * 1000  # don't bother opportunistically filling a part with < 60s of slack
-FFPROBE_TOLERANCE_SECONDS = 2  # small slack for container/muxing rounding during verification
+DEFAULT_MAX_PART_SECONDS = None   # None -> one single audiobook file
+MIN_FILL_MS = 60 * 1000           # don't top up a part with < 60 s of a split chapter
+FFPROBE_TOLERANCE_SECONDS = 2     # container / AAC-priming rounding allowed in verification
+AUDIOBOOK_AAC_BITRATE = "64k"     # XTTS outputs 24 kHz mono speech; 64k mono AAC is plenty
+AUDIOBOOK_CHANNELS = 1
 
 
 class AudiobookAssemblyError(Exception):
     """
-    Raised when the final audiobook assembly stage (merging per-chapter wavs into
-    one or more verified .m4b files) fails. Callers must NOT treat the per-chapter
-    wav fragments in Chapter_wav_files/ as a usable result if this is raised --
-    those are intermediate debugging artifacts only, not a valid output.
+    Raised when merging the per-chapter wavs into verified .m4b file(s) fails.
+    The per-chapter wavs in Chapter_wav_files/ are then left in place for debugging;
+    they are intermediate artifacts, NOT the finished audiobook.
     """
     pass
 
 
+def _wav_info(wav_path):
+    """Duration (ms) and PCM format of a wav, read from its header only (no decoding)."""
+    try:
+        with wave.open(wav_path, 'rb') as w:
+            rate = w.getframerate()
+            duration_ms = int(w.getnframes() * 1000 / rate) if rate else 0
+            return duration_ms, (rate, w.getnchannels(), w.getsampwidth())
+    except (wave.Error, EOFError):
+        pass
+    # Not plain PCM (e.g. a float wav) -- fall back to a full decode.
+    try:
+        seg = AudioSegment.from_wav(wav_path)
+    except (CouldntDecodeError, OSError, IndexError) as e:
+        raise AudiobookAssemblyError(
+            f"Chapter audio {wav_path} is unreadable or corrupt ({e}). "
+            f"Re-run the conversion; the other chapter wavs were kept.") from e
+    return len(seg), (seg.frame_rate, seg.channels, seg.sample_width)
+
+
 def _load_chapter_units(input_dir):
     """
-    Scan input_dir for audio_chapter_N.wav files (in chapter order) and return a list
-    of dicts: {chapter_num, wav_path, duration_ms, cutpoints} where cutpoints is a list
-    of end_ms values (sentence-level cut candidates) taken from the sidecar
-    audio_chapter_N.wav.json manifest, if present and valid. Falls back gracefully
-    (cutpoints = []) if the manifest is missing or corrupted, in which case that
-    chapter is treated as an atomic, non-splittable unit unless it alone exceeds
-    the cap (handled by the hard-cut fallback in _pack_chapters_into_parts).
+    Return the audio_chapter_N.wav files in input_dir, in chapter order, as dicts
+    {chapter_num, wav_path, duration_ms, fmt, cutpoints}. cutpoints are sentence end
+    times (ms) from the audio_chapter_N.wav.json manifest, used only when a length cap
+    forces a chapter to be split; a missing/corrupt manifest just means no cutpoints.
     """
     def sort_key(fname):
         numbers = re.findall(r'\d+', fname)
         return int(numbers[0]) if numbers else 0
 
-    wav_files = sorted(
-        [f for f in os.listdir(input_dir) if f.endswith('.wav')],
-        key=sort_key
-    )
+    wav_files = sorted((f for f in os.listdir(input_dir) if f.endswith('.wav')), key=sort_key)
 
     units = []
     for fname in wav_files:
@@ -388,33 +410,28 @@ def _load_chapter_units(input_dir):
         match = re.search(r'(\d+)', fname)
         chapter_num = int(match.group(1)) if match else len(units)
 
-        manifest_path = wav_path + ".json"
+        duration_ms, fmt = _wav_info(wav_path)
+        if duration_ms <= 0:
+            print(f"Warning: chapter wav {wav_path} is empty; skipping.")
+            continue
+
         cutpoints = []
-        duration_ms = None
+        manifest_path = wav_path + ".json"
         if os.path.exists(manifest_path):
             try:
                 with open(manifest_path, 'r', encoding='utf-8') as mf:
                     manifest = json.load(mf)
-                duration_ms = manifest.get("total_duration_ms")
                 cutpoints = [s["end_ms"] for s in manifest.get("sentences", []) if "end_ms" in s]
-            except Exception as e:
-                print(f"Warning: could not read/parse manifest {manifest_path}: {e}. "
-                      f"Falling back to chapter-atomic-unit for {fname}.")
+            except (OSError, ValueError, TypeError, AttributeError) as e:
+                print(f"Warning: could not parse manifest {manifest_path}: {e}. "
+                      f"{fname} can only be hard-cut if it alone exceeds the length cap.")
                 cutpoints = []
-                duration_ms = None
-
-        if duration_ms is None:
-            # No manifest, or it failed to parse -- measure the wav directly.
-            duration_ms = len(AudioSegment.from_wav(wav_path))
-
-        if duration_ms <= 0:
-            print(f"Warning: chapter wav {wav_path} has zero/near-zero duration; skipping.")
-            continue
 
         units.append({
             "chapter_num": chapter_num,
             "wav_path": wav_path,
             "duration_ms": duration_ms,
+            "fmt": fmt,
             "cutpoints": sorted(set(cp for cp in cutpoints if 0 < cp < duration_ms)),
         })
 
@@ -433,23 +450,24 @@ def _last_cutpoint_at_most(cutpoints, limit_ms):
     return best
 
 
-def pack_chapters_into_parts(chapters):
+def pack_chapters_into_parts(chapters, max_part_ms=None):
     """
-    Pure, audio-free packing algorithm (per 01-architecture.md / 02-research.md).
+    Pure, audio-free packing step.
 
-    chapters: ordered list of dicts {chapter_num, duration_ms, cutpoints} where
-              cutpoints is a sorted list of end_ms values relative to the start of
-              that chapter (sentence-level cut candidates).
+    chapters: ordered list of {chapter_num, duration_ms, cutpoints}.
+    max_part_ms: None/0 -> everything goes into ONE part (the default).
+                 Otherwise each part's total duration is <= max_part_ms, cutting at
+                 chapter boundaries first and sentence cutpoints second; a hard cut is
+                 used (and reported) only if a single sentence is longer than the cap.
 
-    Returns: list of parts; each part is a list of slices:
-             {chapter_num, start_ms, end_ms} (end_ms - start_ms <= MAX_PART_DURATION_MS
-             is NOT individually guaranteed per slice, but the sum of slice durations
-             within one part is <= MAX_PART_DURATION_MS, except for the documented
-             "hard cut" fallback when a single sentence alone exceeds the cap).
-
-    Never reorders content; only decides where to cut. Logs a warning (returned in
-    warnings list, also printed) whenever a hard cut (not at a sentence cutpoint) is used.
+    Returns (parts, warnings); each part is an ordered list of slices
+    {chapter_num, start_ms, end_ms}. Content is never reordered.
     """
+    if not max_part_ms:
+        single = [{"chapter_num": c["chapter_num"], "start_ms": 0, "end_ms": c["duration_ms"]}
+                  for c in chapters if c["duration_ms"] > 0]
+        return ([single] if single else []), []
+
     parts = []
     warnings = []
     current_part = []
@@ -470,12 +488,12 @@ def pack_chapters_into_parts(chapters):
         if duration_ms <= 0:
             continue
 
-        if current_part_ms + duration_ms <= MAX_PART_DURATION_MS:
+        if current_part_ms + duration_ms <= max_part_ms:
             current_part.append({"chapter_num": chapter_num, "start_ms": 0, "end_ms": duration_ms})
             current_part_ms += duration_ms
             continue
 
-        remaining_ms = MAX_PART_DURATION_MS - current_part_ms
+        remaining_ms = max_part_ms - current_part_ms
         remainder_start = 0
 
         if remaining_ms >= MIN_FILL_MS and cutpoints:
@@ -488,18 +506,14 @@ def pack_chapters_into_parts(chapters):
         close_current_part()
 
         cursor = remainder_start
-        while (duration_ms - cursor) > MAX_PART_DURATION_MS:
-            limit = cursor + MAX_PART_DURATION_MS
+        while (duration_ms - cursor) > max_part_ms:
+            limit = cursor + max_part_ms
             split_point = _last_cutpoint_at_most(cutpoints, limit)
             if split_point is None or split_point <= cursor:
-                # No usable sentence cutpoint inside this window -- pathological case
-                # (e.g. a single unsplit "sentence" longer than the whole cap).
-                # Documented, accepted limitation: hard cut at the cap, logged loudly.
                 split_point = limit
-                msg = (f"WARNING: chapter {chapter_num} has no sentence cutpoint between "
-                       f"{cursor}ms and {limit}ms; performing a hard cut at {limit}ms "
-                       f"(not a verified sentence boundary). This indicates a single "
-                       f"sentence/fragment longer than {MAX_PART_DURATION_SECONDS}s.")
+                msg = (f"WARNING: chapter {chapter_num} has no sentence boundary between "
+                       f"{cursor}ms and {limit}ms; hard cut at {limit}ms. A single "
+                       f"sentence/fragment is longer than the {max_part_ms // 1000}s cap.")
                 print(msg)
                 warnings.append(msg)
             parts.append([{"chapter_num": chapter_num, "start_ms": cursor, "end_ms": split_point}])
@@ -513,229 +527,196 @@ def pack_chapters_into_parts(chapters):
     return parts, warnings
 
 
-def _extract_cover_image(ebook_file):
-    """Extract cover art once (reused across all parts). Returns path or None."""
+def _extract_cover_image(ebook_file, work_dir):
+    """Extract cover art with Calibre's ebook-meta into work_dir. Returns path or None."""
+    cover_path = os.path.join(work_dir, 'cover.jpg')
     try:
-        cover_path = ebook_file.rsplit('.', 1)[0] + '.jpg'
         subprocess.run(['ebook-meta', ebook_file, '--get-cover', cover_path],
-                        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if os.path.exists(cover_path):
+                       check=True, capture_output=True)
+        if os.path.exists(cover_path) and os.path.getsize(cover_path) > 0:
             return cover_path
-    except Exception as e:
-        print(f"Note: could not extract cover art (non-fatal, continuing without cover): {e}")
+    except (OSError, subprocess.CalledProcessError) as e:
+        print(f"Note: no cover art extracted (non-fatal, continuing without cover): {e}")
     return None
 
 
-def _render_part_wav(chapters_by_num, slices, output_wav_path, batch_size=256):
-    """
-    Concatenate the AudioSegment slices for one part (in order) into a single wav.
-    Returns total duration in ms.
+def _ffconcat_quote(path):
+    """Quote a path for an ffconcat list (single quotes, ' escaped as '\\'')."""
+    return "'" + os.path.abspath(path).replace("'", "'\\''") + "'"
 
-    Optimisations vs the original:
-    - Chapter WAV files are decoded once and cached in a dict so the same file is
-      never read from disk more than once per part (fixes O(slices) repeated reads).
-    - All slices are collected into a list then joined via raw-bytes concatenation
-      (O(n) memory) instead of AudioSegment += (O(n²) copies).
-    """
-    audio_cache = {}   # chapter_num -> AudioSegment; populated lazily
-    pieces = []
-    total_ms = 0
 
-    for sl in slices:
-        cnum = sl["chapter_num"]
-        if cnum not in audio_cache:
-            audio_cache[cnum] = AudioSegment.from_wav(chapters_by_num[cnum]["wav_path"])
-        piece = audio_cache[cnum][sl["start_ms"]:sl["end_ms"]]
-        pieces.append(piece)
-        total_ms += len(piece)
+def _write_concat_list(chapters_by_num, slices, list_path):
+    """Write an ffconcat list for one part. Returns the expected duration in ms."""
+    expected_ms = 0
+    with open(list_path, 'w', encoding='utf-8') as f:
+        f.write('ffconcat version 1.0\n')
+        for sl in slices:
+            unit = chapters_by_num[sl["chapter_num"]]
+            f.write(f'file {_ffconcat_quote(unit["wav_path"])}\n')
+            if sl["start_ms"] > 0:
+                f.write(f'inpoint {sl["start_ms"] / 1000:.3f}\n')
+            if sl["end_ms"] < unit["duration_ms"]:
+                f.write(f'outpoint {sl["end_ms"] / 1000:.3f}\n')
+            expected_ms += sl["end_ms"] - sl["start_ms"]
+    return expected_ms
 
-    if pieces:
-        ref = pieces[0]
-        raw = b''.join(p.raw_data for p in pieces)
-        combined = AudioSegment(
-            data=raw,
-            sample_width=ref.sample_width,
-            frame_rate=ref.frame_rate,
-            channels=ref.channels,
-        )
-        combined.export(output_wav_path, format='wav')
 
-    return total_ms
+def _ffmeta_escape(value):
+    """Escape a value for ffmpeg's ;FFMETADATA1 format."""
+    return re.sub(r'([=;#\\\n])', r'\\\1', str(value))
 
 
 def _generate_part_metadata(chapters_by_num, slices, metadata_file, part_label=None):
     """
-    Write ffmpeg ;FFMETADATA1 chapter markers scoped to this part's slices only.
-    Keeps original chapter numbers in titles (rather than renumbering per part) so a
-    part starting mid-chapter doesn't confusingly restart at "Chapter 1" -- per
-    01-architecture.md Risk #4 recommendation.
+    Write ffmpeg ;FFMETADATA1 with one chapter marker per slice. Original chapter
+    numbers are kept so a part that starts mid-chapter doesn't restart at "Chapter 1".
     """
-    with open(metadata_file, 'w') as f:
+    with open(metadata_file, 'w', encoding='utf-8') as f:
         f.write(';FFMETADATA1\n')
         if part_label:
-            f.write(f'title={part_label}\n')
+            f.write(f'title={_ffmeta_escape(part_label)}\n')
+            f.write('genre=Audiobook\n')
         start_time = 0
         for sl in slices:
             duration_ms = sl["end_ms"] - sl["start_ms"]
-            title = f'Chapter {sl["chapter_num"] + 1}'
             f.write('[CHAPTER]\nTIMEBASE=1/1000\n')
             f.write(f'START={start_time}\n')
             f.write(f'END={start_time + duration_ms}\n')
-            f.write(f'title={title}\n')
+            f.write(f'title=Chapter {sl["chapter_num"] + 1}\n')
             start_time += duration_ms
 
 
-def _mux_to_m4b(combined_wav, metadata_file, cover_image, output_m4b):
-    os.makedirs(os.path.dirname(output_m4b), exist_ok=True)
-    ffmpeg_cmd = ['ffmpeg', '-y', '-i', combined_wav, '-i', metadata_file]
+def _encode_m4b(list_path, metadata_file, cover_image, output_path):
+    """Stream-concat the listed wavs and encode them to AAC .m4b at output_path."""
+    cmd = ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
+           '-f', 'concat', '-safe', '0', '-i', list_path,
+           '-i', metadata_file]
     if cover_image:
-        ffmpeg_cmd += ['-i', cover_image, '-map', '0:a', '-map', '2:v']
+        cmd += ['-i', cover_image, '-map', '0:a', '-map', '2:v',
+                '-c:v', 'png', '-disposition:v:0', 'attached_pic']
     else:
-        ffmpeg_cmd += ['-map', '0:a']
-    ffmpeg_cmd += ['-map_metadata', '1', '-c:a', 'aac', '-b:a', '192k']
-    if cover_image:
-        ffmpeg_cmd += ['-c:v', 'png', '-disposition:v', 'attached_pic']
-    ffmpeg_cmd += [output_m4b]
-    subprocess.run(ffmpeg_cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        cmd += ['-map', '0:a']
+    cmd += ['-map_metadata', '1', '-map_chapters', '1',
+            '-c:a', 'aac', '-b:a', AUDIOBOOK_AAC_BITRATE, '-ac', str(AUDIOBOOK_CHANNELS),
+            '-movflags', '+faststart', '-f', 'ipod', output_path]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+    except FileNotFoundError as e:
+        raise AudiobookAssemblyError("ffmpeg was not found. Install ffmpeg (e.g. `brew install ffmpeg`).") from e
+    except subprocess.CalledProcessError as e:
+        tail = (e.stderr or '').strip()[-1500:]
+        raise AudiobookAssemblyError(f"ffmpeg failed while encoding {output_path}: {tail}") from e
 
 
-def _verify_m4b(output_m4b):
+def _verify_m4b(path, expected_seconds, max_seconds=None):
     """
-    Verify a rendered .m4b with ffprobe: file exists, non-zero size, ffprobe can read
-    it, and its self-reported duration is within MAX_PART_DURATION_SECONDS + tolerance.
-    Returns the measured duration in seconds. Raises AudiobookAssemblyError on any
-    verification failure -- this is the last line of defense before declaring success.
+    ffprobe the encoded file: it must be readable, its duration must match the summed
+    chapter audio (catches truncated/silently-failed merges) and, when a cap is set,
+    stay within it. Returns the measured duration in seconds.
     """
-    if not os.path.exists(output_m4b) or os.path.getsize(output_m4b) == 0:
-        raise AudiobookAssemblyError(f"Assembly verification failed: {output_m4b} is missing or empty.")
-
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        raise AudiobookAssemblyError(f"Verification failed: {path} is missing or empty.")
     try:
         result = subprocess.run(
             ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
-             '-of', 'default=noprint_wrappers=1:nokey=1', output_m4b],
-            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-        )
-        duration_seconds = float(result.stdout.strip())
-    except FileNotFoundError:
+             '-of', 'default=noprint_wrappers=1:nokey=1', path],
+            check=True, capture_output=True, text=True)
+        duration = float(result.stdout.strip())
+    except FileNotFoundError as e:
+        raise AudiobookAssemblyError("ffprobe was not found. Install ffmpeg (it includes ffprobe).") from e
+    except (subprocess.CalledProcessError, ValueError) as e:
+        raise AudiobookAssemblyError(f"Verification failed: ffprobe could not read {path}: {e}") from e
+
+    tolerance = max(FFPROBE_TOLERANCE_SECONDS, expected_seconds * 0.005)
+    if abs(duration - expected_seconds) > tolerance:
         raise AudiobookAssemblyError(
-            "Assembly verification failed: 'ffprobe' was not found on this system. "
-            "ffmpeg/ffprobe must be installed for output verification."
-        )
-    except Exception as e:
+            f"Verification failed: {path} is {duration:.1f}s long but the chapter audio "
+            f"adds up to {expected_seconds:.1f}s (merge was truncated or corrupted).")
+    if max_seconds and duration > max_seconds + FFPROBE_TOLERANCE_SECONDS:
         raise AudiobookAssemblyError(
-            f"Assembly verification failed: ffprobe could not read {output_m4b}: {e}"
-        )
-
-    if duration_seconds > (MAX_PART_DURATION_SECONDS + FFPROBE_TOLERANCE_SECONDS):
-        raise AudiobookAssemblyError(
-            f"Assembly verification failed: {output_m4b} duration is {duration_seconds:.1f}s, "
-            f"exceeding the {MAX_PART_DURATION_SECONDS}s cap (+{FFPROBE_TOLERANCE_SECONDS}s tolerance)."
-        )
-
-    return duration_seconds
+            f"Verification failed: {path} is {duration:.1f}s, over the {max_seconds:.0f}s cap.")
+    return duration
 
 
-def assemble_audiobook(input_dir, ebook_file, output_dir):
+def _fmt_hms(seconds):
+    seconds = int(round(seconds))
+    return f"{seconds // 3600}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
+
+
+def assemble_audiobook(input_dir, ebook_file, output_dir, max_part_seconds=DEFAULT_MAX_PART_SECONDS):
     """
-    Duration-aware replacement for create_m4b_from_chapters(). Reads all
-    audio_chapter_N.wav files (+ optional .json sentence-cutpoint manifests) from
-    input_dir, packs them into one or more parts capped at MAX_PART_DURATION_SECONDS
-    (splitting at chapter boundaries first, falling back to sentence boundaries only
-    when a single chapter would overflow the cap on its own), renders + muxes each
-    part to a verified .m4b in output_dir, and returns the list of final file paths.
+    Merge all audio_chapter_N.wav files in input_dir into the final audiobook.
 
-    Naming: single-part books -> "<BookName>.m4b" (no behavior change vs. today for
-    short books). Multi-part books -> "<BookName> - Part 1.m4b", "Part 2.m4b", ...
+    max_part_seconds=None (default) -> one file "<Book>.m4b" with chapter markers.
+    max_part_seconds=N -> sequential "<Book> - Part K.m4b" files of at most N seconds
+    (a book that fits in one part still gets the plain "<Book>.m4b" name).
 
-    On any failure, raises AudiobookAssemblyError and leaves all intermediate
-    per-chapter wavs/manifests in input_dir untouched (so the user/debugger can
-    inspect them) -- it never silently treats those fragments as the final result.
-    Only on full success across all parts does the caller proceed to clean up
-    input_dir's contents.
+    All-or-nothing: every output is encoded to a temp file, verified with ffprobe and
+    only then moved into place. On any failure, AudiobookAssemblyError is raised, parts
+    already written by this run are removed, and the chapter wavs are kept for
+    debugging. On success the chapter wavs/manifests are deleted. Returns the paths.
     """
     book_title = os.path.splitext(os.path.basename(ebook_file))[0]
 
     units = _load_chapter_units(input_dir)
     if not units:
         raise AudiobookAssemblyError(
-            f"Assembly failed: no chapter audio (.wav) files found in {input_dir}. "
-            f"Synthesis may not have produced any output."
-        )
+            f"No chapter audio (.wav) files found in {input_dir}; synthesis produced no output.")
 
-    chapters_for_packing = [
-        {"chapter_num": u["chapter_num"], "duration_ms": u["duration_ms"], "cutpoints": u["cutpoints"]}
-        for u in units
-    ]
+    formats = {u["fmt"] for u in units}
+    if len(formats) > 1:
+        raise AudiobookAssemblyError(
+            f"Chapter wavs have mixed audio formats {sorted(formats)} (rate, channels, "
+            f"sample width); they must be identical to be merged.")
+
+    max_part_ms = int(max_part_seconds * 1000) if max_part_seconds else None
     chapters_by_num = {u["chapter_num"]: u for u in units}
-
-    parts, pack_warnings = pack_chapters_into_parts(chapters_for_packing)
+    parts, pack_warnings = pack_chapters_into_parts(
+        [{"chapter_num": u["chapter_num"], "duration_ms": u["duration_ms"], "cutpoints": u["cutpoints"]}
+         for u in units],
+        max_part_ms,
+    )
     if not parts:
-        raise AudiobookAssemblyError("Assembly failed: packing produced zero output parts.")
+        raise AudiobookAssemblyError("Packing produced zero output parts.")
 
-    cover_image = _extract_cover_image(ebook_file)
-
-    temp_dir = tempfile.gettempdir()
+    os.makedirs(output_dir, exist_ok=True)
+    work_dir = tempfile.mkdtemp(prefix="audiobook_assembly_")
     rendered_paths = []
-
     try:
+        cover_image = _extract_cover_image(ebook_file, work_dir)
         for i, slices in enumerate(parts):
-            is_single_part = (len(parts) == 1)
-            if is_single_part:
+            if len(parts) == 1:
                 output_m4b = os.path.join(output_dir, f"{book_title}.m4b")
                 part_label = book_title
             else:
                 output_m4b = os.path.join(output_dir, f"{book_title} - Part {i + 1}.m4b")
                 part_label = f"{book_title} - Part {i + 1}"
 
-            temp_combined_wav = os.path.join(temp_dir, f"combined_part_{i + 1}.wav")
-            metadata_file = os.path.join(temp_dir, f"metadata_part_{i + 1}.txt")
+            list_path = os.path.join(work_dir, f"part_{i + 1}.ffconcat")
+            metadata_file = os.path.join(work_dir, f"part_{i + 1}.ffmeta")
+            temp_m4b = os.path.join(work_dir, f"part_{i + 1}.m4b")
 
-            try:
-                _render_part_wav(chapters_by_num, slices, temp_combined_wav)
-                _generate_part_metadata(chapters_by_num, slices, metadata_file, part_label=part_label)
-                _mux_to_m4b(temp_combined_wav, metadata_file, cover_image, output_m4b)
-                duration_seconds = _verify_m4b(output_m4b)
-                print(f"Verified part {i + 1}/{len(parts)}: {output_m4b} "
-                      f"({duration_seconds:.1f}s, <= {MAX_PART_DURATION_SECONDS}s cap)")
-                rendered_paths.append(output_m4b)
-            except AudiobookAssemblyError:
-                # Already the documented exception type (e.g. raised directly by
-                # _verify_m4b() for an over-cap/unreadable output) -- pass through
-                # unchanged rather than re-wrapping, per the exception contract table.
-                raise
-            except (subprocess.CalledProcessError, CouldntDecodeError, OSError, ValueError) as e:
-                raise AudiobookAssemblyError(
-                    f"Assembly failed while rendering part {i + 1}/{len(parts)} ({output_m4b}): {e}. "
-                    f"Intermediate per-chapter wavs in {input_dir} were NOT deleted; "
-                    f"this output is NOT a usable result."
-                ) from e
-            finally:
-                for f in (temp_combined_wav, metadata_file):
-                    if os.path.exists(f):
-                        try:
-                            os.remove(f)
-                        except OSError:
-                            pass
-    except AudiobookAssemblyError:
-        # Remove any partially-rendered output files for parts that did not pass
-        # verification, so a half-finished multi-part run doesn't masquerade as done.
+            expected_ms = _write_concat_list(chapters_by_num, slices, list_path)
+            _generate_part_metadata(chapters_by_num, slices, metadata_file, part_label=part_label)
+            _encode_m4b(list_path, metadata_file, cover_image, temp_m4b)
+            duration = _verify_m4b(temp_m4b, expected_ms / 1000, max_part_seconds)
+            shutil.move(temp_m4b, output_m4b)  # works across filesystems (tmp -> project dir)
+            rendered_paths.append(output_m4b)
+            print(f"Verified {i + 1}/{len(parts)}: {output_m4b} ({_fmt_hms(duration)})")
+    except (AudiobookAssemblyError, OSError, ValueError) as e:
         for p in rendered_paths:
-            pass  # rendered_paths only contains verified parts; nothing to clean here.
-        raise
-    finally:
-        if cover_image and os.path.exists(cover_image):
             try:
-                os.remove(cover_image)
+                os.remove(p)
             except OSError:
                 pass
-
-    if len(rendered_paths) != len(parts):
+        if isinstance(e, AudiobookAssemblyError):
+            raise
         raise AudiobookAssemblyError(
-            f"Assembly failed: only {len(rendered_paths)}/{len(parts)} parts were verified successfully."
-        )
+            f"Assembly failed: {e}. Chapter wavs in {input_dir} were kept for debugging.") from e
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
-    # All parts verified -- now (and only now) it is safe to clean up the per-chapter
-    # intermediate wavs and manifests, per R5 (never leave fragments as the de facto output).
+    # Success: the chapter wavs are pure intermediates now.
     for u in units:
         for path in (u["wav_path"], u["wav_path"] + ".json"):
             if os.path.exists(path):
@@ -745,12 +726,9 @@ def assemble_audiobook(input_dir, ebook_file, output_dir):
                     print(f"Warning: could not remove intermediate file {path}: {e}")
 
     if pack_warnings:
-        print(f"Assembly completed with {len(pack_warnings)} warning(s) about hard cuts "
-              f"(see above) -- these indicate a single sentence/fragment exceeded the "
-              f"part duration cap on its own.")
+        print(f"Assembly completed with {len(pack_warnings)} hard-cut warning(s) (see above).")
 
     return rendered_paths
-
 
 
 
@@ -1646,12 +1624,108 @@ def convert_chapters_to_audio_standard_model(chapters_dir, output_audio_dir, tem
 
 
 
+# ---------------------------------------------------------------------------
+# Accepted input formats
+#
+# .txt is chaptered directly (no Calibre). Every other format goes through Calibre's
+# ebook-convert -> EPUB -> chapters, so any format Calibre reads *as text* works.
+# Image-only formats (comics .cbz/.cbr, scanned .djvu) are deliberately not accepted:
+# there is no text in them to narrate.
+# ---------------------------------------------------------------------------
+
+SUPPORTED_INPUT_FORMATS = {
+    ".epub": "EPUB (best results: real chapters, cover, title)",
+    ".mobi": "Kindle MOBI (DRM-free only)",
+    ".azw": "Kindle AZW (DRM-free only)",
+    ".azw3": "Kindle AZW3/KF8 (DRM-free only)",
+    ".fb2": "FictionBook",
+    ".docx": "Microsoft Word",
+    ".odt": "OpenDocument Text",
+    ".rtf": "Rich Text Format",
+    ".html": "HTML",
+    ".htm": "HTML",
+    ".xhtml": "XHTML",
+    ".lit": "Microsoft Reader",
+    ".pdb": "Palm eReader",
+    ".txt": "Plain text (see warning)",
+    ".pdf": "PDF (see warning)",
+}
+
+INPUT_FORMAT_WARNINGS = {
+    ".txt": (
+        "TXT files have no real chapter structure, so chapters are guessed: a new chapter "
+        "starts at a heading on its own line ('Chapter 3', 'CHAPTER IV', a lone Roman "
+        "numeral, or '# Title'), and short sections are merged until a chapter has about "
+        "2,300+ characters; with no headings, chapters are cut by size. Separate paragraphs "
+        "with blank lines for good results. The file must be UTF-8 encoded, otherwise some "
+        "characters come out garbled. There is no cover or title metadata; the file name "
+        "is used as the book title."
+    ),
+    ".pdf": (
+        "PDF is a page-layout format, not a text format. Expect page headers, footers and "
+        "page numbers to be read aloud, footnotes to interrupt sentences, multi-column "
+        "pages, tables and captions to be read out of order, words hyphenated across lines "
+        "to be split, and weak chapter detection. Scanned PDFs (images of pages) contain "
+        "no text at all and must be OCR'd first (e.g. `ocrmypdf in.pdf out.pdf`). If an "
+        "EPUB or DOCX version of the book exists, use that instead."
+    ),
+}
+
+MIN_EXTRACTED_TEXT_CHARS = 100  # less than this after extraction = nothing to narrate
+
+
+def check_input_format(path):
+    """
+    Validate the input file's extension before any work starts.
+    Returns (ok, error_message, warnings).
+    """
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in SUPPORTED_INPUT_FORMATS:
+        return False, (
+            f"Unsupported input format '{ext or '(no extension)'}'. "
+            f"Accepted formats: {', '.join(SUPPORTED_INPUT_FORMATS)}."
+        ), []
+    warnings = [f"{ext.upper()[1:]} input: {INPUT_FORMAT_WARNINGS[ext]}"] if ext in INPUT_FORMAT_WARNINGS else []
+    return True, "", warnings
+
+
+def supported_formats_markdown():
+    exts = ", ".join(f"`{e}`" for e in SUPPORTED_INPUT_FORMATS)
+    lines = [f"**Accepted formats:** {exts}. EPUB gives the best results; "
+             f"Kindle formats must be DRM-free.", ""]
+    for ext, text in INPUT_FORMAT_WARNINGS.items():
+        lines += [f"⚠️ **{ext}:** {text}", ""]
+    return "\n".join(lines)
+
+
+def _minutes_to_cap_seconds(max_part_minutes):
+    """UI/CLI minutes -> seconds cap; 0, empty or invalid means no cap (one file)."""
+    try:
+        minutes = float(max_part_minutes or 0)
+    except (TypeError, ValueError):
+        minutes = 0
+    return minutes * 60 if minutes > 0 else None
+
+
+
 # Define the functions to be used in the Gradio interface
-def convert_ebook_to_audio(ebook_file, target_voice_file, language, use_custom_model, custom_model_file, custom_config_file, custom_vocab_file, temperature, length_penalty, repetition_penalty, top_k, top_p, speed, enable_text_splitting, custom_model_url=None, progress=gr.Progress()):
+def convert_ebook_to_audio(ebook_file, target_voice_file, language, use_custom_model, custom_model_file, custom_config_file, custom_vocab_file, temperature, length_penalty, repetition_penalty, top_k, top_p, speed, enable_text_splitting, custom_model_url=None, max_part_minutes=None, progress=gr.Progress()):
 
     ebook_file_path = args.ebook if args.ebook else ebook_file.name
     target_voice = args.voice if args.voice else target_voice_file.name if target_voice_file else None
     custom_model = None
+
+    # Reject unsupported formats up front and surface format-specific warnings.
+    fmt_ok, fmt_error, input_warnings = check_input_format(ebook_file_path)
+    if not fmt_ok:
+        print(fmt_error)
+        return fmt_error, None
+    for w in input_warnings:
+        print(f"WARNING: {w}")
+        if not args.headless:
+            gr.Warning(w)
+    input_ext = os.path.splitext(ebook_file_path)[1].lower()
+    max_part_seconds = _minutes_to_cap_seconds(max_part_minutes)
 
 
     working_files = os.path.join(".", "Working_files", "temp_ebook")
@@ -1735,6 +1809,20 @@ def convert_ebook_to_audio(ebook_file, target_voice_file, language, use_custom_m
         print(msg)
         return msg, None
 
+    extracted_chars = 0
+    for fname in chapter_txt_files:
+        with open(os.path.join(chapters_directory, fname), 'r', encoding='utf-8', errors='replace') as fh:
+            extracted_chars += len(fh.read().strip())
+    if extracted_chars < MIN_EXTRACTED_TEXT_CHARS:
+        if input_ext == ".pdf":
+            hint = ("This PDF looks scanned (images of pages, no text layer). Run OCR first, "
+                    "e.g. `ocrmypdf input.pdf output.pdf`, then convert the OCR'd file.")
+        else:
+            hint = "The file may be empty, image-only or DRM-protected."
+        msg = f"Only {extracted_chars} characters of text could be extracted, so there is nothing to narrate. {hint}"
+        print(msg)
+        return msg, None
+
     audiobook_output_path = os.path.join(".", "Audiobooks")
     
     try:
@@ -1755,7 +1843,8 @@ def convert_ebook_to_audio(ebook_file, target_voice_file, language, use_custom_m
     os.makedirs(audiobook_output_path, exist_ok=True)
 
     try:
-        part_paths = assemble_audiobook(output_audio_directory, ebook_file_path, audiobook_output_path)
+        part_paths = assemble_audiobook(output_audio_directory, ebook_file_path, audiobook_output_path,
+                                        max_part_seconds=max_part_seconds)
     except AudiobookAssemblyError as e:
         error_message = (
             f"Audiobook assembly failed: {e} "
@@ -1775,13 +1864,15 @@ def convert_ebook_to_audio(ebook_file, target_voice_file, language, use_custom_m
         print(f"Error updating progress: {e}")
 
     if len(part_paths) == 1:
-        status_message = f"Audiobook created at {part_paths[0]}"
+        status_message = f"Audiobook created as one file: {part_paths[0]}"
     else:
         joined = "\n".join(part_paths)
         status_message = (
             f"Audiobook created as {len(part_paths)} sequential parts "
-            f"(each <= {MAX_PART_DURATION_SECONDS // 60} minutes):\n{joined}"
+            f"(each <= {max_part_seconds / 60:g} minutes):\n{joined}"
         )
+    if input_warnings:
+        status_message += "\n\n" + "\n\n".join(f"WARNING: {w}" for w in input_warnings)
     print(status_message)
     # First part is returned as the single playable filepath for the Gradio audio
     # player; list_audiobook_files()/download_audiobooks() already glob all .m4b
@@ -1844,9 +1935,16 @@ def run_gradio_interface():
             with gr.TabItem("Input Options"):
                 with gr.Row():
                     with gr.Column(scale=3):
-                        ebook_file = gr.File(label="eBook File")
+                        ebook_file = gr.File(label="eBook / Document File", file_types=list(SUPPORTED_INPUT_FORMATS))
+                        with gr.Accordion("Accepted formats and warnings", open=False):
+                            gr.Markdown(supported_formats_markdown())
                         target_voice_file = gr.File(label="Target Voice File (Optional)")
                         language = gr.Dropdown(label="Language", choices=language_options, value="en")
+                        max_part_minutes = gr.Number(
+                            label="Max minutes per output file",
+                            value=0, minimum=0, precision=0,
+                            info="0 = one single audiobook file (default). E.g. 30 = sequential 30-minute parts."
+                        )
 
                     with gr.Column(scale=3):
                         use_custom_model = gr.Checkbox(label="Use Custom Model")
@@ -1937,7 +2035,7 @@ def run_gradio_interface():
             inputs=[
                 ebook_file, target_voice_file, language, use_custom_model, custom_model_file, custom_config_file, 
                 custom_vocab_file, temperature, length_penalty, repetition_penalty, 
-                top_k, top_p, speed, enable_text_splitting, custom_model_url
+                top_k, top_p, speed, enable_text_splitting, custom_model_url, max_part_minutes
             ],
             outputs=[output, audio_player]
         )
@@ -2004,7 +2102,7 @@ if args.headless:
 
 
     # Example headless execution
-    convert_ebook_to_audio(ebook_file_path, target_voice, args.language, args.use_custom_model, args.custom_model, args.custom_config, args.custom_vocab, args.temperature, args.length_penalty, args.repetition_penalty, args.top_k, args.top_p, args.speed, args.enable_text_splitting, custom_model_url)
+    convert_ebook_to_audio(ebook_file_path, target_voice, args.language, args.use_custom_model, args.custom_model, args.custom_config, args.custom_vocab, args.temperature, args.length_penalty, args.repetition_penalty, args.top_k, args.top_p, args.speed, args.enable_text_splitting, custom_model_url, args.max_part_minutes)
 
 
 else:
